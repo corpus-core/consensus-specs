@@ -19,4 +19,5 @@ from eth_consensus_specs.izar import {preset_name} as izar
             "RANDAO_MIXES_GINDEX_IZAR": "GeneralizedIndex(360)",
             "EXECUTION_BLOCK_HASH_GINDEX_IZAR": "GeneralizedIndex(2856)",
             "FINALIZED_ROOT_GINDEX_IZAR": "GeneralizedIndex(735)",
+            "CERTIFICATE_ENTRY_GINDEX": "GeneralizedIndex(32768)",
         }

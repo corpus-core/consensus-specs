@@ -422,7 +422,7 @@ def test_core_update_with_finality(spec, state):
 
     for _ in range(6):
         update, finalized_block = next_update_with_finality(spec, state, blocks, store)
-        assert spec.has_finalized_header(update)
+        assert update.finality_branch != spec.FinalizedRootBranch()
         spec.process_core_update(store, update, state.slot, state.genesis_validators_root)
         assert store.finalized_header.beacon.slot >= bootstrap_header.beacon.slot
         if store.finalized_header != bootstrap_header:
@@ -471,7 +471,7 @@ def test_core_update_without_finality_keeps_finalized_header(spec, state):
     signed_block = apply_block(spec, state)
 
     update = set_update_with_finality(spec, state, store, signed_block, None)
-    assert not spec.has_finalized_header(update)
+    assert update.finality_branch == spec.FinalizedRootBranch()
     spec.process_core_update(store, update, state.slot, state.genesis_validators_root)
 
     assert store.finalized_header == bootstrap_header

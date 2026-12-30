@@ -14,6 +14,7 @@
     - [LightClientCoreBootstrap](#lightclientcorebootstrap)
     - [LightClientCoreUpdatesByRange](#lightclientcoreupdatesbyrange)
     - [LightClientHeadConfirmation](#lightclientheadconfirmation)
+    - [LightClientCoreSkipByEpoch](#lightclientcoreskipbyepoch)
     - [LightClientEpochProofByEpoch](#lightclientepochproofbyepoch)
 
 <!-- mdformat-toc end -->
@@ -65,6 +66,13 @@ NOT contain more than `MAX_REQUEST_LIGHT_CLIENT_UPDATES` results.
 
 Requests the latest `LightClientHeadConfirmation` the node holds, or the
 confirmation of a given block root.
+
+#### LightClientCoreSkipByEpoch
+
+Requests a `LightClientCoreSkip` from the core of a given `base_epoch` to a
+given target epoch, or to the latest epoch the node can serve. A node that
+serves it keeps the `CoreMembers` of the last `MAX_CORE_SKIP_EPOCHS` epochs, or
+their deltas.
 
 #### LightClientEpochProofByEpoch
 

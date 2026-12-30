@@ -15,7 +15,10 @@
   - [`create_light_client_head_confirmation`](#create_light_client_head_confirmation)
   - [`create_core_delta`](#create_core_delta)
   - [`create_empty_head_confirmation`](#create_empty_head_confirmation)
+  - [`create_finality`](#create_finality)
   - [`create_light_client_core_update`](#create_light_client_core_update)
+  - [`create_core_vote_certificate`](#create_core_vote_certificate)
+  - [`create_light_client_core_skip`](#create_light_client_core_skip)
 
 <!-- mdformat-toc end -->
 
@@ -237,6 +240,29 @@ def create_empty_head_confirmation(
     )
 ```
 
+### `create_finality`
+
+```python
+def create_finality(
+    state: BeaconState, finalized_block: SignedBeaconBlock | None
+) -> tuple[LightClientCoreHeader, FinalizedRootBranch]:
+    """
+    Return the header of ``finalized_block`` and the branch that proves it as
+    the finalized checkpoint recorded in ``state``, both empty for ``None``.
+    """
+    if finalized_block is None:
+        return LightClientCoreHeader.empty(), FinalizedRootBranch()
+    finalized_header = LightClientCoreHeader.empty()
+    if state.finalized_checkpoint.root != Bytes32():
+        finalized_header = block_to_light_client_core_header(finalized_block)
+        assert hash_tree_root(finalized_header.beacon) == state.finalized_checkpoint.root
+    else:
+        assert finalized_block.message.slot == GENESIS_SLOT
+    return finalized_header, FinalizedRootBranch(
+        data=compute_merkle_proof(state, FINALIZED_ROOT_GINDEX_IZAR)
+    )
+```
+
 ### `create_light_client_core_update`
 
 ```python
@@ -265,17 +291,7 @@ def create_light_client_core_update(
     assert hash_tree_root(next_core_members) == attesting_set.core_root
     assert confirmation.attested_header == block_to_light_client_core_header(block)
 
-    finalized_header = LightClientCoreHeader.empty()
-    finality_branch = FinalizedRootBranch()
-    if finalized_block is not None:
-        if state.finalized_checkpoint.root != Bytes32():
-            finalized_header = block_to_light_client_core_header(finalized_block)
-            assert hash_tree_root(finalized_header.beacon) == state.finalized_checkpoint.root
-        else:
-            assert finalized_block.message.slot == GENESIS_SLOT
-        finality_branch = FinalizedRootBranch(
-            data=compute_merkle_proof(state, FINALIZED_ROOT_GINDEX_IZAR)
-        )
+    finalized_header, finality_branch = create_finality(state, finalized_block)
 
     return LightClientCoreUpdate(
         confirmation=confirmation,
@@ -288,6 +304,130 @@ def create_light_client_core_update(
             data=compute_merkle_proof(state, get_randao_mix_gindex(next_epoch))
         ),
         delta=create_core_delta(core_members, next_core_members),
+        finalized_header=finalized_header,
+        finality_branch=finality_branch,
+    )
+```
+
+### `create_core_vote_certificate`
+
+*Note*: The blocks of the target epoch and of the next carry the attestations
+with one XMSS signature per attester, so a node can build a certificate from
+blocks alone. The entries depend on `core_members`, the core that the light
+client holds, but the hash tree roots of the signatures do not, so a node that
+caches them builds a certificate for another stored core with a few hashes per
+member.
+
+```python
+def create_core_vote_certificate(
+    core_members: CoreMembers, target: Checkpoint, attestations: Sequence[SingleAttestation]
+) -> CoreVoteCertificate:
+    """
+    Return the certificate that the members in ``core_members`` whose votes are
+    in ``attestations`` voted for ``target``.
+    """
+    votes = {
+        attestation.attester_index: attestation
+        for attestation in attestations
+        if attestation.data.target == target
+    }
+    entries = []
+    starts = []
+    positions = []
+    signed_weight = Gwei(0)
+    for position, member in enumerate(core_members):
+        if member.slashed or member.validator_index not in votes:
+            entries.append(CertificateEntry.empty())
+            continue
+        entries.append(
+            CertificateEntry(
+                signature=votes[member.validator_index].signature, weight_before=signed_weight
+            )
+        )
+        starts.append(signed_weight)
+        positions.append(position)
+        signed_weight += member.effective_balance
+
+    committed_entries = CertificateEntries(data=entries)
+    statement = CertificateStatement(
+        core_root=hash_tree_root(core_members),
+        target=target,
+        entries_root=hash_tree_root(committed_entries),
+        signed_weight=signed_weight,
+    )
+    core_weight = Gwei(sum(member.effective_balance for member in core_members))
+    coin_count = Uint64(1)
+    while not is_sufficient_coin_count(signed_weight, core_weight, coin_count):
+        coin_count += Uint64(1)
+        assert coin_count <= MAX_CERTIFICATE_COINS
+
+    # The position whose range each coin falls into
+    seed = hash_tree_root(statement)
+    selected = set()
+    for index in range(coin_count):
+        coin = compute_certificate_coin(seed, Uint64(index), signed_weight)
+        selected.add(positions[len([start for start in starts if start <= coin]) - 1])
+
+    vote_data: list[AttestationData] = []
+    reveals = []
+    for position in sorted(selected):
+        data = votes[core_members[position].validator_index].data
+        if data not in vote_data:
+            vote_data.append(data)
+        gindex = GeneralizedIndex(CERTIFICATE_ENTRY_GINDEX + position)
+        reveals.append(
+            CertificateReveal(
+                position=Uint64(position),
+                data_index=Uint64(vote_data.index(data)),
+                entry=entries[position],
+                branch=CertificateEntryBranch(data=compute_merkle_proof(committed_entries, gindex)),
+            )
+        )
+    return CoreVoteCertificate(
+        statement=statement,
+        coin_count=coin_count,
+        vote_data=CertificateVoteData(data=vote_data),
+        reveals=CertificateReveals(data=reveals),
+    )
+```
+
+### `create_light_client_core_skip`
+
+```python
+def create_light_client_core_skip(
+    state: BeaconState,
+    block: SignedBeaconBlock,
+    certificate: CoreVoteCertificate,
+    stored_core_members: CoreMembers,
+    core_members: CoreMembers,
+    finalized_block: SignedBeaconBlock | None,
+) -> LightClientCoreSkip:
+    """
+    Return the skip from ``stored_core_members``, the core a light client holds,
+    to the epoch of the target of ``certificate``. ``block``, whose post-state
+    is ``state``, is the block of that checkpoint, ``core_members`` are the
+    members of its epoch, and ``finalized_block`` is as in
+    ``create_light_client_core_update``.
+    """
+    target = certificate.statement.target
+    attesting_set = get_attesting_set(state, target.epoch)
+    assert certificate.statement.core_root == hash_tree_root(stored_core_members)
+    assert hash_tree_root(core_members) == attesting_set.core_root
+    assert hash_tree_root(block.message) == target.root
+    finalized_header, finality_branch = create_finality(state, finalized_block)
+
+    return LightClientCoreSkip(
+        attested_header=block_to_light_client_core_header(block),
+        certificate=certificate,
+        attesting_set=create_attesting_set_summary(attesting_set),
+        attesting_set_branch=AttestingSetBranch(
+            data=compute_merkle_proof(state, get_attesting_set_gindex(target.epoch))
+        ),
+        randao_mix=get_randao_mix_for_epoch(state, target.epoch),
+        randao_mix_branch=RandaoMixBranch(
+            data=compute_merkle_proof(state, get_randao_mix_gindex(target.epoch))
+        ),
+        delta=create_core_delta(stored_core_members, core_members),
         finalized_header=finalized_header,
         finality_branch=finality_branch,
     )

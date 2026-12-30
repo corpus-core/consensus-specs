@@ -14,6 +14,10 @@
   - [`HeadChain`](#headchain)
   - [`CoreAttestations`](#coreattestations)
   - [`EpochProofData`](#epochproofdata)
+  - [`CertificateEntries`](#certificateentries)
+  - [`CertificateEntryBranch`](#certificateentrybranch)
+  - [`CertificateVoteData`](#certificatevotedata)
+  - [`CertificateReveals`](#certificatereveals)
 - [Constants](#constants)
   - [Generalized indices](#generalized-indices)
   - [Misc](#misc)
@@ -26,6 +30,11 @@
   - [`LightClientHeadConfirmation`](#lightclientheadconfirmation)
   - [`CoreDelta`](#coredelta)
   - [`LightClientCoreUpdate`](#lightclientcoreupdate)
+  - [`CertificateEntry`](#certificateentry)
+  - [`CertificateReveal`](#certificatereveal)
+  - [`CertificateStatement`](#certificatestatement)
+  - [`CoreVoteCertificate`](#corevotecertificate)
+  - [`LightClientCoreSkip`](#lightclientcoreskip)
   - [`EpochProofPublicInputs`](#epochproofpublicinputs)
   - [`LightClientEpochProof`](#lightclientepochproof)
   - [`LightClientCoreStore`](#lightclientcorestore)
@@ -36,9 +45,13 @@
   - [`compute_attester_seed`](#compute_attester_seed)
   - [`get_slot_core_positions`](#get_slot_core_positions)
   - [`is_valid_light_client_core_header`](#is_valid_light_client_core_header)
+  - [`is_valid_attesting_set`](#is_valid_attesting_set)
   - [`is_valid_core_snapshot`](#is_valid_core_snapshot)
   - [`apply_core_delta`](#apply_core_delta)
-  - [`has_finalized_header`](#has_finalized_header)
+  - [`is_valid_finality`](#is_valid_finality)
+  - [`is_sufficient_coin_count`](#is_sufficient_coin_count)
+  - [`compute_certificate_coin`](#compute_certificate_coin)
+  - [`is_valid_core_vote_certificate`](#is_valid_core_vote_certificate)
   - [`is_supported_proof_system`](#is_supported_proof_system)
   - [`verify_epoch_proof`](#verify_epoch_proof)
 - [Light client initialization](#light-client-initialization)
@@ -47,6 +60,7 @@
   - [`validate_head_confirmation`](#validate_head_confirmation)
   - [`process_head_confirmation`](#process_head_confirmation)
   - [`process_core_update`](#process_core_update)
+  - [`process_core_skip`](#process_core_skip)
   - [`process_epoch_proof`](#process_epoch_proof)
 
 <!-- mdformat-toc end -->
@@ -171,6 +185,51 @@ class EpochProofData(ByteList):
     LIMIT = MAX_EPOCH_PROOF_SIZE
 ```
 
+### `CertificateEntries`
+
+```python
+class CertificateEntries(List[CertificateEntry]):
+    """
+    One entry per core member, in the order of ``CoreMembers``, empty for a
+    member without a vote. Only its root and a few entries reach a light client.
+    """
+
+    LIMIT = ATTESTING_SET_LIMIT
+```
+
+### `CertificateEntryBranch`
+
+```python
+class CertificateEntryBranch(Vector[Bytes32]):
+    """
+    A Merkle branch proving one entry within ``CertificateEntries``.
+    """
+
+    LENGTH = floorlog2(CERTIFICATE_ENTRY_GINDEX)
+```
+
+### `CertificateVoteData`
+
+```python
+class CertificateVoteData(List[AttestationData]):
+    """
+    The distinct ``AttestationData`` of the votes a certificate reveals.
+    """
+
+    LIMIT = MAX_CERTIFICATE_VOTE_DATA
+```
+
+### `CertificateReveals`
+
+```python
+class CertificateReveals(List[CertificateReveal]):
+    """
+    The entries of a certificate that its coins select, by position.
+    """
+
+    LIMIT = MAX_CERTIFICATE_COINS
+```
+
 ## Constants
 
 ### Generalized indices
@@ -181,6 +240,7 @@ class EpochProofData(ByteList):
 | `RANDAO_MIXES_GINDEX_IZAR`         | `get_generalized_index(BeaconState, "randao_mixes")` (= 360)                                                       |
 | `EXECUTION_BLOCK_HASH_GINDEX_IZAR` | `get_generalized_index(BeaconBlockBody, "signed_execution_payload_bid", "message", "parent_block_hash")` (= 2,856) |
 | `FINALIZED_ROOT_GINDEX_IZAR`       | `get_generalized_index(BeaconState, "finalized_checkpoint", "root")` (= 735)                                       |
+| `CERTIFICATE_ENTRY_GINDEX`         | `get_generalized_index(CertificateEntries, 0)` (= 32,768)                                                          |
 
 *Note*: The branches to the three attesting sets have the same length, and so
 have those to the randao mixes; `get_attesting_set_gindex` and
@@ -198,6 +258,19 @@ same field of the payload bid.
 | `MAX_CONFIRMATION_GROUPS`       | `Uint64(2**2)` (= 4)          |
 | `MAX_HEAD_CHAIN`                | `Uint64(2**3)` (= 8)          |
 | `MAX_EPOCH_PROOF_SIZE`          | `Uint64(2**21)` (= 2,097,152) |
+| `CERTIFICATE_NUMERATOR`         | `Uint64(2)`                   |
+| `CERTIFICATE_DENOMINATOR`       | `Uint64(3)`                   |
+| `CERTIFICATE_SECURITY_BITS`     | `Uint64(2**7)` (= 128)        |
+| `MAX_CERTIFICATE_COINS`         | `Uint64(2**10)` (= 1,024)     |
+| `MAX_CERTIFICATE_VOTE_DATA`     | `Uint64(2**8)` (= 256)        |
+| `MAX_CORE_SKIP_EPOCHS`          | `Uint64(2**8)` (= 256)        |
+
+*Note*: `MAX_CORE_SKIP_EPOCHS` is `MIN_VALIDATOR_WITHDRAWABILITY_DELAY`. A
+member of the core of epoch `e` is active in `e`, so it cannot withdraw before
+`e + MAX_CORE_SKIP_EPOCHS` and still has its stake locked in every epoch that a
+skip can lead to. Attester slashings are disabled in Izar, so a double vote is
+not slashable yet. Once a later upgrade enables them, a double vote that a
+member casts up to then is slashable, unless it was slashed before.
 
 ## Containers
 
@@ -317,6 +390,84 @@ zero root of genesis.
 ```python
 class LightClientCoreUpdate(Container):
     confirmation: LightClientHeadConfirmation
+    attesting_set: AttestingSetSummary
+    attesting_set_branch: AttestingSetBranch
+    randao_mix: Bytes32
+    randao_mix_branch: RandaoMixBranch
+    delta: CoreDelta
+    finalized_header: LightClientCoreHeader
+    finality_branch: FinalizedRootBranch
+```
+
+### `CertificateEntry`
+
+*Note*: `weight_before` is the weight of the votes at all earlier positions. The
+entry of a member with weight `w` covers the range
+`[weight_before, weight_before + w)` of the signed weight.
+
+```python
+class CertificateEntry(Container):
+    signature: XMSSSignature
+    weight_before: Gwei
+```
+
+### `CertificateReveal`
+
+*Note*: `data_index` is the position of the signed `AttestationData` in
+`vote_data` of the certificate.
+
+```python
+class CertificateReveal(Container):
+    position: Uint64
+    data_index: Uint64
+    entry: CertificateEntry
+    branch: CertificateEntryBranch
+```
+
+### `CertificateStatement`
+
+*Note*: What a certificate commits to before its coins are known: their seed is
+the hash tree root of the statement.
+
+```python
+class CertificateStatement(Container):
+    core_root: Root
+    target: Checkpoint
+    entries_root: Root
+    signed_weight: Gwei
+```
+
+### `CoreVoteCertificate`
+
+*Note*: Shows that members of the core with root `statement.core_root` that hold
+more than `CERTIFICATE_NUMERATOR / CERTIFICATE_DENOMINATOR` of its weight voted
+for the checkpoint `statement.target`, without carrying all their signatures: a
+[compact certificate](https://eprint.iacr.org/2020/1568). The prover commits to
+all votes in `statement.entries_root`, and `coin_count` coins derived from that
+commitment select, by weight, the votes to reveal. It needs hashes and XMSS
+signatures only, no proof system.
+
+```python
+class CoreVoteCertificate(Container):
+    statement: CertificateStatement
+    coin_count: Uint64
+    vote_data: CertificateVoteData
+    reveals: CertificateReveals
+```
+
+### `LightClientCoreSkip`
+
+*Note*: Leads from the stored set to the attesting set of a later epoch `t`
+without the sets in between. `certificate` shows that the stored core voted for
+the checkpoint of `t`, whose block is `attested_header`. The state of that block
+holds the attesting set of `t` and the randao mix that seeds its committees,
+`delta` leads from the stored core members to those of `t`, and finality is
+carried as in `LightClientCoreUpdate`.
+
+```python
+class LightClientCoreSkip(Container):
+    attested_header: LightClientCoreHeader
+    certificate: CoreVoteCertificate
     attesting_set: AttestingSetSummary
     attesting_set_branch: AttestingSetBranch
     randao_mix: Bytes32
@@ -500,6 +651,40 @@ def is_valid_light_client_core_header(header: LightClientCoreHeader) -> bool:
     )
 ```
 
+### `is_valid_attesting_set`
+
+```python
+def is_valid_attesting_set(
+    attesting_set: AttestingSetSummary,
+    attesting_set_branch: AttestingSetBranch,
+    randao_mix: Bytes32,
+    randao_mix_branch: RandaoMixBranch,
+    state_root: Root,
+) -> bool:
+    """
+    Return whether the state with ``state_root`` holds the attesting set that
+    ``attesting_set`` stands for and ``randao_mix`` as the mix that seeds its
+    committees.
+    """
+    gindex = get_attesting_set_gindex(attesting_set.epoch)
+    if not is_valid_merkle_branch(
+        leaf=compute_attesting_set_root(attesting_set),
+        branch=attesting_set_branch,
+        depth=floorlog2(gindex),
+        index=get_subtree_index(gindex),
+        root=state_root,
+    ):
+        return False
+    gindex = get_randao_mix_gindex(attesting_set.epoch)
+    return is_valid_merkle_branch(
+        leaf=randao_mix,
+        branch=randao_mix_branch,
+        depth=floorlog2(gindex),
+        index=get_subtree_index(gindex),
+        root=state_root,
+    )
+```
+
 ### `is_valid_core_snapshot`
 
 ```python
@@ -509,23 +694,12 @@ def is_valid_core_snapshot(snapshot: CoreSnapshot, state_root: Root) -> bool:
     randao mix that seeds its committees under ``state_root``, and the members
     the set commits to.
     """
-    epoch = snapshot.attesting_set.epoch
-    gindex = get_attesting_set_gindex(epoch)
-    if not is_valid_merkle_branch(
-        leaf=compute_attesting_set_root(snapshot.attesting_set),
-        branch=snapshot.attesting_set_branch,
-        depth=floorlog2(gindex),
-        index=get_subtree_index(gindex),
-        root=state_root,
-    ):
-        return False
-    gindex = get_randao_mix_gindex(epoch)
-    if not is_valid_merkle_branch(
-        leaf=snapshot.randao_mix,
-        branch=snapshot.randao_mix_branch,
-        depth=floorlog2(gindex),
-        index=get_subtree_index(gindex),
-        root=state_root,
+    if not is_valid_attesting_set(
+        snapshot.attesting_set,
+        snapshot.attesting_set_branch,
+        snapshot.randao_mix,
+        snapshot.randao_mix_branch,
+        state_root,
     ):
         return False
     return hash_tree_root(snapshot.core_members) == snapshot.attesting_set.core_root
@@ -558,15 +732,144 @@ def apply_core_delta(members: CoreMembers, delta: CoreDelta) -> CoreMembers:
     return CoreMembers(data=[current[index] for index in sorted(current)])
 ```
 
-### `has_finalized_header`
+### `is_valid_finality`
+
+*Note*: An empty branch carries no finality and needs an empty header. The
+genesis checkpoint is recorded as the zero root, so an empty header with a
+branch proves that root.
 
 ```python
-def has_finalized_header(update: LightClientCoreUpdate) -> bool:
+def is_valid_finality(
+    finalized_header: LightClientCoreHeader, finality_branch: FinalizedRootBranch, state_root: Root
+) -> bool:
     """
-    Return whether ``update`` proves the finalized checkpoint recorded in the
-    state of its attested header.
+    Return whether ``finalized_header`` is the block of the finalized checkpoint
+    recorded in the state with ``state_root``, or finality is left out.
     """
-    return update.finality_branch != FinalizedRootBranch()
+    is_empty = finalized_header == LightClientCoreHeader.empty()
+    if finality_branch == FinalizedRootBranch():
+        return is_empty
+    if is_empty:
+        finalized_root = Bytes32()
+    else:
+        if not is_valid_light_client_core_header(finalized_header):
+            return False
+        finalized_root = hash_tree_root(finalized_header.beacon)
+    return is_valid_merkle_branch(
+        leaf=finalized_root,
+        branch=finality_branch,
+        depth=floorlog2(FINALIZED_ROOT_GINDEX_IZAR),
+        index=get_subtree_index(FINALIZED_ROOT_GINDEX_IZAR),
+        root=state_root,
+    )
+```
+
+### `is_sufficient_coin_count`
+
+*Note*: If the members that signed hold at most the share `p` of the core weight
+and the certificate claims the share `s`, each coin hits a valid vote with
+probability at most `p / s`. The coins suffice if `(p / s) ** coin_count` is at
+most `2 ** -CERTIFICATE_SECURITY_BITS` for `p` the certificate threshold, so a
+prover that tries many commitments gains nothing within that many attempts. The
+bound depends on weight only, not on how it is spread over the members.
+
+```python
+def is_sufficient_coin_count(signed_weight: Gwei, core_weight: Gwei, coin_count: Uint64) -> bool:
+    """
+    Return whether ``coin_count`` coins over ``signed_weight`` show that more
+    than the certificate threshold of ``core_weight`` signed.
+    """
+    signed = int(signed_weight // EFFECTIVE_BALANCE_INCREMENT) * int(CERTIFICATE_DENOMINATOR)
+    proven = int(core_weight // EFFECTIVE_BALANCE_INCREMENT) * int(CERTIFICATE_NUMERATOR)
+    count = int(coin_count)
+    return signed**count >= 2 ** int(CERTIFICATE_SECURITY_BITS) * proven**count
+```
+
+*Note*: With `MAX_CERTIFICATE_COINS` coins, a certificate needs votes of about
+73 percent of the stored core weight; with 92 percent it takes 276 coins. The
+security level is TBD: the 128 bits cover the attempts of a prover and the
+remaining failure probability together, and 192 bits take half as many coins
+again.
+
+### `compute_certificate_coin`
+
+```python
+def compute_certificate_coin(seed: Root, index: Uint64, signed_weight: Gwei) -> Gwei:
+    """
+    Return coin ``index`` of the certificate with ``seed``, a point in
+    ``[0, signed_weight)``.
+    """
+    digest = sha256(seed + uint_to_bytes(index))
+    return Gwei(int.from_bytes(digest[0:16], ENDIANNESS) % int(signed_weight))
+```
+
+### `is_valid_core_vote_certificate`
+
+*Note*: `core_members` are the members the light client holds, so their keys,
+weights and slashed status do not depend on the prover. A slashed member counts
+in the core weight, but its vote has no weight.
+
+```python
+def is_valid_core_vote_certificate(
+    certificate: CoreVoteCertificate, core_members: CoreMembers, genesis_validators_root: Root
+) -> bool:
+    """
+    Return whether ``certificate`` shows that more than the certificate
+    threshold of the weight of ``core_members`` voted for its target.
+    """
+    statement = certificate.statement
+    if statement.core_root != hash_tree_root(core_members):
+        return False
+    core_weight = Gwei(sum(member.effective_balance for member in core_members))
+    if not 0 < statement.signed_weight <= core_weight:
+        return False
+    if certificate.coin_count > MAX_CERTIFICATE_COINS:
+        return False
+    if not is_sufficient_coin_count(statement.signed_weight, core_weight, certificate.coin_count):
+        return False
+
+    # The signing root of every vote for the target
+    domain = compute_domain(
+        DOMAIN_BEACON_ATTESTER,
+        compute_fork_version(statement.target.epoch),
+        genesis_validators_root,
+    )
+    signing_roots = []
+    for data in certificate.vote_data:
+        if data.target != statement.target:
+            return False
+        if compute_epoch_at_slot(data.slot) != statement.target.epoch:
+            return False
+        signing_roots.append(compute_signing_root(data, domain))
+
+    # Every revealed vote is valid and part of the commitment
+    ranges = []
+    for reveal in certificate.reveals:
+        if reveal.position >= len(core_members) or reveal.data_index >= len(signing_roots):
+            return False
+        member = core_members[reveal.position]
+        if member.slashed:
+            return False
+        if not is_valid_merkle_branch(
+            leaf=hash_tree_root(reveal.entry),
+            branch=reveal.branch,
+            depth=floorlog2(CERTIFICATE_ENTRY_GINDEX),
+            index=reveal.position,
+            root=statement.entries_root,
+        ):
+            return False
+        if not xmss_verify(member.pubkey, signing_roots[reveal.data_index], reveal.entry.signature):
+            return False
+        start = reveal.entry.weight_before
+        ranges.append((start, start + member.effective_balance))
+
+    # Every coin falls into the range of a revealed vote
+    seed = hash_tree_root(statement)
+    for index in range(certificate.coin_count):
+        coin = compute_certificate_coin(seed, Uint64(index), statement.signed_weight)
+        if not any(start <= coin < end for start, end in ranges):
+            return False
+    return True
 ```
 
 ### `is_supported_proof_system`
@@ -729,10 +1032,10 @@ confirmed head, needs no new votes: its state was accepted with it, so the
 update MAY carry a confirmation without attestations. This is how a light client
 leaves the epoch of its trusted checkpoint without a confirmation of another
 block of that epoch. A light client that missed `n` epochs applies `n` updates
-in sequence; an epoch proof replaces them by one. An update that carries
-finality moves `store.finalized_header` forward; the genesis checkpoint is
-recorded as the zero root, so an empty `finalized_header` with a branch proves
-that root.
+in sequence; a core skip or an epoch proof replaces them by one. An update that
+carries finality moves `store.finalized_header` forward; the genesis checkpoint
+is recorded as the zero root, so an empty `finalized_header` with a branch
+proves that root.
 
 ```python
 def process_core_update(
@@ -753,21 +1056,12 @@ def process_core_update(
     # A state of epoch e holds the attesting set of e + 1 and the mix that seeds its committees
     next_epoch = Epoch(store.attesting_set.epoch + 1)
     assert update.attesting_set.epoch == next_epoch
-    gindex = get_attesting_set_gindex(next_epoch)
-    assert is_valid_merkle_branch(
-        leaf=compute_attesting_set_root(update.attesting_set),
-        branch=update.attesting_set_branch,
-        depth=floorlog2(gindex),
-        index=get_subtree_index(gindex),
-        root=header.beacon.state_root,
-    )
-    gindex = get_randao_mix_gindex(next_epoch)
-    assert is_valid_merkle_branch(
-        leaf=update.randao_mix,
-        branch=update.randao_mix_branch,
-        depth=floorlog2(gindex),
-        index=get_subtree_index(gindex),
-        root=header.beacon.state_root,
+    assert is_valid_attesting_set(
+        update.attesting_set,
+        update.attesting_set_branch,
+        update.randao_mix,
+        update.randao_mix_branch,
+        header.beacon.state_root,
     )
 
     assert update.delta.base_root == store.attesting_set.core_root
@@ -775,22 +1069,9 @@ def process_core_update(
     assert hash_tree_root(core_members) == update.attesting_set.core_root
 
     # The finalized checkpoint recorded in the state, if the update carries it
-    if not has_finalized_header(update):
-        assert update.finalized_header == LightClientCoreHeader.empty()
-    else:
-        if update.finalized_header == LightClientCoreHeader.empty():
-            finalized_root = Bytes32()
-        else:
-            assert is_valid_light_client_core_header(update.finalized_header)
-            finalized_root = hash_tree_root(update.finalized_header.beacon)
-        gindex = FINALIZED_ROOT_GINDEX_IZAR
-        assert is_valid_merkle_branch(
-            leaf=finalized_root,
-            branch=update.finality_branch,
-            depth=floorlog2(gindex),
-            index=get_subtree_index(gindex),
-            root=header.beacon.state_root,
-        )
+    assert is_valid_finality(
+        update.finalized_header, update.finality_branch, header.beacon.state_root
+    )
 
     store.header = header
     store.attesting_set = update.attesting_set
@@ -798,11 +1079,76 @@ def process_core_update(
     store.seed = compute_attester_seed(next_epoch, update.randao_mix)
     if header.beacon.slot > store.head.beacon.slot:
         store.head = header
-    if (
-        has_finalized_header(update)
-        and update.finalized_header.beacon.slot > store.finalized_header.beacon.slot
-    ):
+    if update.finalized_header.beacon.slot > store.finalized_header.beacon.slot:
         store.finalized_header = update.finalized_header
+```
+
+### `process_core_skip`
+
+*Note*: For a light client that was offline. One skip replaces the set updates
+of up to `MAX_CORE_SKIP_EPOCHS` epochs: most members of the stored core still
+vote, and their target votes name the checkpoint of the later epoch whatever the
+sets in between were. The votes are weighed with the stored core alone, so
+nothing in the skip can change whose votes count. Members that left the core
+since and still sign count as well, so the skip is sound while the members that
+left and the dishonest ones together hold at most the certificate threshold of
+the stored core.
+
+*Note*: `trusted_checkpoint` is a finalized checkpoint from a source the light
+client trusts, such as a set of checkpoint providers. With it, a false skip
+needs both a false checkpoint and a forged certificate. Without it, the light
+client MUST NOT skip more than `MAX_CORE_SKIP_EPOCHS` epochs, which is within
+the weak subjectivity period. A longer absence takes a trusted checkpoint, or
+one skip after the other while the period lasts.
+
+*Note*: The store is then in the epoch of the target. If the block of the
+checkpoint is in that epoch, its state also holds the next set, and the light
+client can move on with a set update that names it without votes.
+
+```python
+def process_core_skip(
+    store: LightClientCoreStore,
+    skip: LightClientCoreSkip,
+    trusted_checkpoint: Checkpoint | None,
+    current_slot: Slot,
+    genesis_validators_root: Root,
+) -> None:
+    header = skip.attested_header
+    target = skip.certificate.statement.target
+    assert is_valid_light_client_core_header(header)
+    assert hash_tree_root(header.beacon) == target.root
+    assert header.beacon.slot <= compute_start_slot_at_epoch(target.epoch) <= current_slot
+    assert target.epoch > store.attesting_set.epoch
+    if trusted_checkpoint is None:
+        assert target.epoch <= store.attesting_set.epoch + MAX_CORE_SKIP_EPOCHS
+    else:
+        assert target == trusted_checkpoint
+
+    assert is_valid_core_vote_certificate(
+        skip.certificate, store.core_members, genesis_validators_root
+    )
+
+    assert skip.attesting_set.epoch == target.epoch
+    assert is_valid_attesting_set(
+        skip.attesting_set,
+        skip.attesting_set_branch,
+        skip.randao_mix,
+        skip.randao_mix_branch,
+        header.beacon.state_root,
+    )
+    assert skip.delta.base_root == store.attesting_set.core_root
+    core_members = apply_core_delta(store.core_members, skip.delta)
+    assert hash_tree_root(core_members) == skip.attesting_set.core_root
+    assert is_valid_finality(skip.finalized_header, skip.finality_branch, header.beacon.state_root)
+
+    store.header = header
+    store.attesting_set = skip.attesting_set
+    store.core_members = core_members
+    store.seed = compute_attester_seed(target.epoch, skip.randao_mix)
+    if header.beacon.slot > store.head.beacon.slot:
+        store.head = header
+    if skip.finalized_header.beacon.slot > store.finalized_header.beacon.slot:
+        store.finalized_header = skip.finalized_header
 ```
 
 ### `process_epoch_proof`

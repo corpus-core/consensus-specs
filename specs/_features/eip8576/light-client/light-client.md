@@ -38,7 +38,11 @@ with the network under PQ Orbit.
    [`process_core_update`](./sync-protocol.md#process_core_update), in order.
    The update for the epoch of the bootstrap header MAY name that header with a
    confirmation without votes, since the store accepted its state at
-   initialization. Where a provider offers
+   initialization. If it missed several epochs, it SHOULD fetch a
+   [`LightClientCoreSkip`](./sync-protocol.md#lightclientcoreskip) from its
+   stored core to a recent epoch instead and pass it to
+   [`process_core_skip`](./sync-protocol.md#process_core_skip), with a finalized
+   checkpoint from a trusted source where it has one. Where a provider offers
    [`LightClientEpochProof`](./sync-protocol.md#lightclientepochproof) objects
    for a proof system the light client supports, it MAY pass one to
    [`process_epoch_proof`](./sync-protocol.md#process_epoch_proof) instead, then
